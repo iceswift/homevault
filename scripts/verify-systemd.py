@@ -10,7 +10,8 @@ root = Path(__file__).resolve().parents[1]
 templates = root / 'deploy'
 with tempfile.TemporaryDirectory(prefix='homevault-unit-verify-') as tmp:
     paths = []
-    for name in ['homevault-backup.service', 'homevault-backup.timer', 'homevault-monitor.service', 'homevault-monitor.timer', 'homevault-capture.service', 'homevault-capture.timer', 'homevault-capture-monitor.service', 'homevault-capture-monitor.timer']:
+    for name in ['homevault-backup.service', 'homevault-backup.timer', 'homevault-monitor.service', 'homevault-monitor.timer', 'homevault-capture.service', 'homevault-capture-monitor.timer', 'homevault-capture-monitor.service', 'homevault-capture.timer',
+                 'homevault-workflow-preflight.service', 'homevault-workflow-backup.service', 'homevault-workflow-monitor.service']:
         lines = (templates / name).read_text().splitlines()
         # This validates syntax/dependencies with existing test executable/user,
         # not installation permissions, source access or a real service run.

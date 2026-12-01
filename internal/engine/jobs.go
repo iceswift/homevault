@@ -18,15 +18,28 @@ import (
 )
 
 type JobAttempt struct {
-	ID            string    `json:"id"`
-	Started       time.Time `json:"started"`
-	Finished      time.Time `json:"finished,omitempty"`
-	Status        string    `json:"status"`
-	Phase         string    `json:"phase"`
-	BackupPassed  bool      `json:"backup_passed"`
-	CheckPassed   bool      `json:"check_passed"`
-	CapturePassed bool      `json:"capture_passed,omitempty"`
+	ID            string      `json:"id"`
+	Started       time.Time   `json:"started"`
+	Finished      time.Time   `json:"finished,omitempty"`
+	Status        string      `json:"status"`
+	Phase         string      `json:"phase"`
+	BackupPassed  bool        `json:"backup_passed"`
+	CheckPassed   bool        `json:"check_passed"`
+	CapturePassed bool        `json:"capture_passed,omitempty"`
+	Timings       *JobTimings `json:"timings,omitempty"`
 }
+
+type JobTimings struct {
+	CaptureMS *int64 `json:"capture_ms,omitempty"`
+	BackupMS  *int64 `json:"backup_ms,omitempty"`
+	CheckMS   *int64 `json:"check_ms,omitempty"`
+}
+
+func elapsedMS(start time.Time) *int64 {
+	ms := time.Since(start).Milliseconds()
+	return &ms
+}
+
 type JobStatus struct {
 	Version      int          `json:"version"`
 	Project      string       `json:"project"`
@@ -200,6 +213,7 @@ func (e *Engine) runJob(ctx context.Context, project string, prepare jobPreparat
 		}
 	}
 	started := false
+	skipped := false
 	jobErr := e.withLock(ctx, func() (result error) {
 		state, err := e.JobStatus(project)
 		if err != nil {
@@ -221,12 +235,28 @@ func (e *Engine) runJob(ctx context.Context, project string, prepare jobPreparat
 		if prepare != nil {
 			attempt.Phase = "capture"
 		}
+		previous := state.Latest
 		state.Latest = attempt
 		if err = writeState(e.jobPath(project), state); err != nil {
 			return err
 		}
 		started = true
+		attempt.Timings = &JobTimings{}
 		defer func() {
+			if errors.Is(result, ErrOutsideMaintenanceWindow) {
+				// Capture never sent a stop request. Keep the previous job
+				// record so a scheduled skip cannot report a failed backup.
+				var restoreErr error
+				if previous.Status == "never-run" {
+					restoreErr = os.Remove(e.jobPath(project))
+				} else {
+					state.Latest = previous
+					restoreErr = writeState(e.jobPath(project), state)
+				}
+				skipped = true
+				result = restoreErr
+				return
+			}
 			attempt.Finished = time.Now().UTC()
 			attempt.Status = "failed"
 			if result == nil {
@@ -247,7 +277,9 @@ func (e *Engine) runJob(ctx context.Context, project string, prepare jobPreparat
 		}()
 		if prepare != nil {
 			var cleanup func() error
+			phaseStarted := time.Now()
 			p, cleanup, err = prepare(ctx, p)
+			attempt.Timings.CaptureMS = elapsedMS(phaseStarted)
 			if err != nil {
 				return err
 			}
@@ -265,7 +297,10 @@ func (e *Engine) runJob(ctx context.Context, project string, prepare jobPreparat
 				return err
 			}
 		}
-		if err = e.backupLocked(ctx, p); err != nil {
+		phaseStarted := time.Now()
+		err = e.backupLocked(ctx, p)
+		attempt.Timings.BackupMS = elapsedMS(phaseStarted)
+		if err != nil {
 			return err
 		}
 		attempt.BackupPassed = true
@@ -274,13 +309,22 @@ func (e *Engine) runJob(ctx context.Context, project string, prepare jobPreparat
 		if err = writeState(e.jobPath(project), state); err != nil {
 			return err
 		}
-		if _, err = e.command(ctx, "job repository metadata check", false, "check"); err != nil {
+		phaseStarted = time.Now()
+		_, err = e.command(ctx, "job repository metadata check", false, "check")
+		attempt.Timings.CheckMS = elapsedMS(phaseStarted)
+		if err != nil {
 			return err
 		}
 		attempt.CheckPassed = true
 		return nil
 	})
 	// A refused reviewed request must not send alerts or fabricate an attempt.
+	if skipped {
+		if jobErr != nil {
+			return jobErr
+		}
+		return ErrOutsideMaintenanceWindow
+	}
 	if expectedID != nil && !started {
 		return jobErr
 	}

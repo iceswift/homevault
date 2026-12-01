@@ -47,7 +47,11 @@ def main():
     files = {name: (ROOT / name).read_bytes() for name in ['LICENSE', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md']}
     for doc in DOCS:
         files['docs/' + doc] = (ROOT / 'docs' / doc).read_bytes()
-    files['scripts/quickstart-smoke.sh'] = (ROOT / 'scripts/quickstart-smoke.sh').read_bytes()
+    for name in ('scripts/quickstart-smoke.sh', 'scripts/planned-workflow.py',
+                 'scripts/prepare-recovery-files.py', 'deploy/workflow-plan.example.json',
+                 'deploy/homevault-workflow-backup.service', 'deploy/homevault-workflow-monitor.service',
+                 'deploy/homevault-workflow-preflight.service'):
+        files[name] = (ROOT / name).read_bytes().replace(b'\r\n', b'\n')
     args.output.mkdir(mode=0o700)
     checksums = []
     for arch in ['amd64', 'arm64']:

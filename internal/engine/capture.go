@@ -8,6 +8,7 @@ import (
 	"errors"
 	"homevault/internal/config"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,7 +181,7 @@ func (e *Engine) RunCapturedJob(ctx context.Context, project string, plan Captur
 		return ErrOutsideMaintenanceWindow
 	}
 	return e.runBackupJob(ctx, project, func(ctx context.Context, p config.Project) (config.Project, func() error, error) {
-		return e.captureProject(ctx, p, plan, dockerCapture{})
+		return e.captureProject(ctx, p, plan, dockerCapture{}, time.Now)
 	})
 }
 
@@ -219,12 +220,13 @@ func (e *Engine) CheckCaptureSource(ctx context.Context, project string, plan Ca
 	if _, err = os.Lstat(filepath.Join(e.cfg.StateDir, "guards", p.Name+".json")); !os.IsNotExist(err) {
 		return errors.New("capture guard remains; review before stopping")
 	}
-	return checkMediaTree(ctx, p.Paths[0])
+	_, err = checkMediaTree(ctx, p.Paths[0])
+	return err
 }
 
-func (e *Engine) captureProject(ctx context.Context, p config.Project, plan CapturePlan, docker captureBackend) (captured config.Project, cleanup func() error, result error) {
+func (e *Engine) captureProject(ctx context.Context, p config.Project, plan CapturePlan, docker captureBackend, now func() time.Time) (captured config.Project, cleanup func() error, result error) {
 	// Called only under the job's operation lock. Recheck window after waiting.
-	if !plan.inWindow(time.Now()) {
+	if !plan.inWindow(now()) {
 		return captured, nil, ErrOutsideMaintenanceWindow
 	}
 	before, err := docker.inspect(ctx, plan.ContainerID)
@@ -253,15 +255,47 @@ func (e *Engine) captureProject(ctx context.Context, p config.Project, plan Capt
 	if _, err = os.Lstat(guardFile); !os.IsNotExist(err) {
 		return captured, nil, errors.New("previous capture guard remains; inspect/resume before retry")
 	}
-	if err = checkMediaTree(ctx, p.Paths[0]); err != nil {
+	mediaBytes, err := checkMediaTree(ctx, p.Paths[0])
+	if err != nil {
 		return captured, nil, err
+	}
+	dbBytes := uint64(dbInfo.Size())
+	wal, err := os.Lstat(p.Databases[0].Source + "-wal")
+	if err == nil {
+		if !wal.Mode().IsRegular() {
+			return captured, nil, errors.New("live WAL must be a regular file; no app stopped")
+		}
+		dbBytes += uint64(wal.Size())
+	} else if !os.IsNotExist(err) {
+		return captured, nil, errors.New("cannot inspect live WAL; no app stopped")
+	}
+	free, err := captureFreeBytes(e.cfg.StateDir)
+	const margin = 1 << 30
+	// Allow for the raw DB+WAL, SQLite export, and the backup job's
+	// preparation copy on the state filesystem.
+	if err != nil || free < margin || mediaBytes > free-margin || dbBytes > (free-margin-mediaBytes)/3 {
+		return captured, nil, errors.New("insufficient fresh capture staging budget; no app stopped")
+	}
+	if !plan.inWindow(now()) {
+		return captured, nil, ErrOutsideMaintenanceWindow
 	}
 	destination, err := os.MkdirTemp(e.cfg.StateDir, "captured-")
 	if err != nil {
 		return captured, nil, errors.New("cannot create private fresh capture")
 	}
-	os.Mkdir(filepath.Join(destination, "db"), 0700)
-	os.Mkdir(filepath.Join(destination, "raw"), 0700)
+	stopAttempted := false
+	defer func() {
+		if !stopAttempted {
+			if err := os.RemoveAll(destination); err != nil {
+				result = errors.New("cannot remove unused capture staging directory")
+			}
+		}
+	}()
+	for _, dir := range []string{"db", "raw"} {
+		if err := os.Mkdir(filepath.Join(destination, dir), 0700); err != nil {
+			return captured, nil, errors.New("cannot create fresh capture subdirectory; no app stopped")
+		}
+	}
 	var nonce [12]byte
 	if _, err = rand.Read(nonce[:]); err != nil {
 		return captured, nil, err
@@ -274,9 +308,15 @@ func (e *Engine) captureProject(ctx context.Context, p config.Project, plan Capt
 		_ = clearPauseGuard(guardFile, guard.Nonce)
 		return captured, nil, err
 	}
+	armed, err := loadPauseGuard(guardFile)
+	if err != nil || armed.Nonce != guard.Nonce || time.Until(guard.Deadline) < time.Second {
+		return captured, nil, errors.Join(errors.New("pause guard expired before stop; capture cancelled"), clearPauseGuard(guardFile, guard.Nonce))
+	}
 	pauseCtx, cancel := context.WithDeadline(ctx, guard.Deadline)
 	defer cancel()
 	stopCompleted := false
+	var pauseStarted time.Time
+	var pauseDuration time.Duration
 	// Always attempt restart with an independent timeout, even after cancellation.
 	// A stop timeout retains the armed guard to cover delayed Docker stop requests.
 	resume := func() error {
@@ -288,6 +328,7 @@ func (e *Engine) captureProject(ctx context.Context, p config.Project, plan Capt
 		for {
 			info, err := docker.inspect(resumeCtx, plan.ContainerID)
 			if err == nil && info.ID == plan.ContainerID && info.Image == plan.ImageID && info.Running && info.Health == "healthy" {
+				pauseDuration = time.Since(pauseStarted)
 				if stopCompleted {
 					return clearPauseGuard(guardFile, guard.Nonce)
 				}
@@ -301,11 +342,18 @@ func (e *Engine) captureProject(ctx context.Context, p config.Project, plan Capt
 		}
 	}
 	pausedErr := func() error {
-		defer func() { result = errors.Join(result, resume()) }()
-		armed, err := loadPauseGuard(guardFile)
-		if err != nil || armed.Nonce != guard.Nonce || time.Until(guard.Deadline) < time.Second {
-			return errors.New("pause guard expired before stop; capture cancelled")
+		if err := pauseCtx.Err(); err != nil {
+			return errors.Join(err, clearPauseGuard(guardFile, guard.Nonce))
 		}
+		if !plan.inWindow(now()) {
+			if err := clearPauseGuard(guardFile, guard.Nonce); err != nil {
+				return err
+			}
+			return ErrOutsideMaintenanceWindow
+		}
+		stopAttempted = true
+		pauseStarted = time.Now()
+		defer func() { result = errors.Join(result, resume()) }()
 		if err := docker.stop(pauseCtx, plan.ContainerID); err != nil {
 			return err
 		}
@@ -346,10 +394,11 @@ func (e *Engine) captureProject(ctx context.Context, p config.Project, plan Capt
 	} // Retain failed plaintext for private diagnosis.
 	// A fresh manifest accompanies media inside the encrypted snapshot. No secrets.
 	manifest := struct {
-		Project    string    `json:"project"`
-		CapturedAt time.Time `json:"captured_at"`
-		Image      string    `json:"image"`
-	}{p.Name, time.Now().UTC(), plan.ImageID}
+		Project      string    `json:"project"`
+		CapturedAt   time.Time `json:"captured_at"`
+		Image        string    `json:"image"`
+		PauseSeconds float64   `json:"pause_seconds"`
+	}{p.Name, time.Now().UTC(), plan.ImageID, pauseDuration.Seconds()}
 	if err = writeState(filepath.Join(destination, "info", "capture.json"), manifest); err != nil {
 		return captured, nil, err
 	}
@@ -361,8 +410,9 @@ func (e *Engine) captureProject(ctx context.Context, p config.Project, plan Capt
 	return captured, cleanup, nil
 }
 
-func checkMediaTree(ctx context.Context, root string) error {
-	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+func checkMediaTree(ctx context.Context, root string) (uint64, error) {
+	var bytes uint64
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -379,9 +429,14 @@ func checkMediaTree(ctx context.Context, root string) error {
 				return errors.New("media is not readable; no app stopped")
 			}
 			f.Close()
+			if uint64(info.Size()) > math.MaxUint64-bytes {
+				return errors.New("media size exceeds capture budget")
+			}
+			bytes += uint64(info.Size())
 		}
 		return nil
 	})
+	return bytes, err
 }
 func copyMediaTree(ctx context.Context, source, target string) error {
 	return filepath.WalkDir(source, func(path string, d os.DirEntry, err error) error {
