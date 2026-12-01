@@ -45,6 +45,10 @@ def verify_workflow(package, root, env):
     result = json.loads(run(coordinator + ["run", "--confirm", "--no-send"]))
     if result["result"] != "success" or result["monitor"]["health"] != "healthy":
         raise ValueError("packaged workflow did not complete a healthy backup")
+    stages = json.loads(run(coordinator + ["staging", "--older-than-hours", "1"]))
+    area = next(area for area in stages["areas"] if area["area"] == "coordinator")
+    if stages["mode"] != "dry-run" or area["candidate_bytes"] != 0 or [e["reason"] for e in area["entries"]] != ["recent"]:
+        raise ValueError("packaged staging dry run did not preserve the recent backup stage")
     snapshots = json.loads(run(cli + ["snapshots", "synthetic"]))
     if len(snapshots) != 1:
         raise ValueError("packaged workflow expected exactly one snapshot")

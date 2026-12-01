@@ -128,6 +128,31 @@ class CoordinatorTest(unittest.TestCase):
         with self.assertRaises(m.Stop):suite.monitor(w)
         self.assertFalse((suite.state_dir/'static-alert.json').exists())
         self.assertEqual(suite.status(w)['last_success'],at)
+    def test_missed_run_alert_then_verified_retry(self):
+        self.w['enabled'] = True
+
+        def fake(args, **kwargs):
+            self.calls.append(args)
+            if 'status' in args:
+                at = m.stamp()
+                return json.dumps({'last_success':at, 'latest':{
+                    'id':'fixture-job', 'status':'success', 'backup_passed':True,
+                    'check_passed':True, 'started':at}}).encode()
+            return b''
+
+        suite = self.suite(fake)
+        w = suite.workflows['static']
+        old = (m.now() - timedelta(hours=48)).isoformat()
+        suite.persist(w, {'version':1, 'binding':suite.binding(w), 'last_success':old,
+                          'captured_at':old, 'latest':{'result':'success'}, 'history':[]})
+        self.assertEqual(suite.monitor(w, no_send=True)['health'], 'overdue')
+        self.assertFalse(self.calls)
+        self.assertEqual(suite.monitor(w)['notification'], 'sent')
+        self.assertEqual(suite.monitor(w)['notification'], 'deduplicated-or-not-needed')
+        self.assertEqual(self.calls[-1][-2:], ['stale', '--confirm'])
+        self.assertEqual(suite.run(w)['result'], 'success')
+        self.assertEqual(suite.monitor(w)['notification'], 'sent')
+        self.assertEqual(self.calls[-1][-2:], ['recovered', '--confirm'])
     def test_verified_job_success_is_separate_from_delivery(self):
         self.w['enabled']=True
         def fake(args,**kw):
@@ -157,6 +182,60 @@ class CoordinatorTest(unittest.TestCase):
             with self.assertRaises(m.Stop):
                 with m.locked(lock):pass
         with self.assertRaises(m.Stop):m.command([sys.executable,'-c',"print('x'*100000)"],output=True,limit=1000)
+    def test_staging_inventory_and_dry_run_protect_unverified_and_owned_stages(self):
+        suite = self.suite()
+        at = m.now()
+        old = at - timedelta(hours=48)
+        engine = Path(suite.base['state_dir'])
+        engine.mkdir(mode=0o700)
+        (engine/'captured-fixture').mkdir(mode=0o700)
+
+        reasons = {
+            'a': 'candidate', 'b': 'protected', 'c': 'attempt-not-verified',
+            'd': 'recent', 'e': 'unmeasured-or-unsafe-tree', 'f': 'no-attempt-record',
+        }
+        attempts = []
+        for char in reasons:
+            run = suite.stages / ('static-' + char*24)
+            run.mkdir(mode=0o700)
+            (run/'proof.txt').write_bytes(b'generated-data')
+            if char == 'f':
+                continue
+            attempts.append({'id':char*24, 'started':old.isoformat(), 'finished':old.isoformat(),
+                             'result':'success', 'capture_verified':True,
+                             'upload_verified':True, 'check_verified':True})
+        (suite.stages/('static-'+'b'*24)/'.keep').touch()
+        attempts[2]['result'] = 'failed'
+        attempts[3]['finished'] = at.isoformat()
+        (suite.stages/('static-'+'e'*24)/'link').symlink_to(self.root)
+        record = {'version':1, 'binding':suite.binding(self.w), 'latest':attempts[-1], 'history':attempts}
+        suite.persist(self.w, record)
+
+        stages_before = sorted(suite.stages.rglob('*'))
+        inventory = suite.staging()
+        self.assertEqual(inventory['mode'], 'inventory')
+        self.assertEqual(inventory['areas'][0]['candidate_bytes'], 0)
+        report = suite.staging(24)
+        self.assertEqual(report['mode'], 'dry-run')
+        coordinator, engine_area = report['areas']
+        self.assertEqual({e['stage'][-1]:e['reason'] for e in coordinator['entries']}, reasons)
+        self.assertGreater(coordinator['candidate_bytes'], 0)
+        self.assertEqual(engine_area['entries'][0]['reason'], 'engine-managed')
+        self.assertEqual(engine_area['candidate_bytes'], 0)
+        self.assertEqual(sorted(suite.stages.rglob('*')), stages_before)
+        self.assertEqual(suite.status(self.w), record)
+
+        guard = engine/'guards'/'static-project.json'
+        guard.parent.mkdir(mode=0o700)
+        guard.touch()
+        self.assertEqual(suite.staging(24)['areas'][0]['candidate_bytes'], 0)
+        guard.unlink()
+        record['latest'] = {'id':'7'*24, 'result':'running'}
+        suite.persist(self.w, record)
+        self.assertEqual(suite.staging(24)['areas'][0]['entries'][0]['reason'], 'running-or-interrupted')
+        with m.locked(suite.state_dir/'workflow.lock'):
+            with self.assertRaisesRegex(m.Stop, 'source-or-workflow-busy'):
+                suite.staging(24)
     def test_sealed_bundle_rejects_bad_hash_and_stale_source(self):
         root=self.root/'sealed';root.mkdir()
         folder=root/(m.now().strftime('%Y%m%dT%H%M%SZ')+'-123');folder.mkdir()

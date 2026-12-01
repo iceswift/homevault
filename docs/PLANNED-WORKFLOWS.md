@@ -151,10 +151,29 @@ processes can use the space. Both pause adapters recheck their window immediatel
 before requesting the stop.
 
 Coordinator stages and failed Go captures are retained privately for inspection.
-There is **no automatic local-stage cleanup or aggregate disk quota**. Before
-enabling a recurring schedule, review how to age out inactive stages after
-checking their associated job and preserving any evidence needed for recovery
-or investigation. Root-owned host secrets and
+Use the suite's staging report to inspect allocated bytes and available space.
+Choose an age explicitly when requesting a cleanup dry run:
+
+```sh
+python3 /reviewed/planned-workflow.py --plan /private/workflows.json staging
+python3 /reviewed/planned-workflow.py --plan /private/workflows.json staging --older-than-hours 168
+```
+
+The estimate uses filesystem blocks and is reported per area. An entry with
+`complete_measurement: false` has a partial or unavailable byte count. Free-space
+figures can refer to the same filesystem. The report takes the suite lock and
+returns unavailable during a coordinator run. A candidate must have a matching
+verified workflow attempt whose finish time is at least the requested age.
+Stages with failed, unknown or interrupted attempts, unresolved pause guards,
+unsafe entries, or a `.keep` marker at the stage root are excluded. To retain a
+specific coordinator stage for investigation, place an empty `.keep` file in
+that stage directory. Older stages whose attempt records have rolled out of
+bounded history need manual review. Engine-managed capture and preparation
+directories are listed for visibility and always excluded from candidates.
+
+The report only reads stage metadata and leaves stage contents in place. There
+is **no automatic local-stage cleanup or aggregate disk quota**. Review the
+report and a cleanup policy before enabling recurring schedules. Root-owned host secrets and
 image/bootstrap refresh remain reviewed maintenance tasks, not part of this
 nightly four-adapter suite. Off-server keys/catalogs must be maintained separately.
 No real Drive retention deletion or prune is introduced by this coordinator.
