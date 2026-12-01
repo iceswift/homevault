@@ -52,8 +52,13 @@ repository and credential paths. For example use `/var/lib/homevault-workflows`
 beside an existing `/var/lib/homevault` engine state, not inside it. Go correctly
 refuses backup sources that overlap protected state/keys.
 
+The Linux package includes the coordinator, its staging helper and the examples
+under `deploy/`. Start from `deploy/workflow-plan.example.json` and set the
+absolute paths to your extracted binary, base config and private workflow root.
+Point the example file entry at a generated file for the first local trial.
 All operator-prepared workflows start with `enabled: false` and notifications
-disabled. `preflight` still checks metadata/access/identity while disabled. It is
+disabled. A webhook file is required only when notifications are enabled.
+`preflight` still checks source metadata/access/identity while disabled. It is
 not a live capture, backup, provider-auth test or delivery test. An unselected JSON
 window is reported separately. Monitoring says `not-activated`, never `healthy`,
 for a disabled workflow. It does not fabricate a successful first run.
@@ -79,6 +84,16 @@ only after preparation/capture and the actual Go backup+metadata check succeed.
 A failed preparation before Go starts is still persisted as a workflow failure;
 the previous successful capture/upload timestamps remain intact. History is
 bounded to 32 attempts. A running attempt older than two hours is unhealthy.
+
+The Go job record reports elapsed `capture_ms`, `backup_ms` and `check_ms`
+for phases reached. Backup time includes local preparation and the Restic call.
+The coordinator records `stage_seconds` for its own staging and copies timing
+fields from a verified Go record when available. A SQLite or JSON capture
+manifest reports `pause_seconds` from the stop request until healthy resume is
+observed. This measures the stop/resume interval as seen by HomeVault.
+Old records remain readable with the new binary. Older binaries with strict job
+record parsing need a separate state directory or the matching pre-upgrade state
+when rolling back.
 
 Monitoring checks **both original capture time and verified upload time**. Uploading
 an old sealed dump cannot hide stale source data. An already uploaded identical
@@ -127,10 +142,19 @@ permissions/pins again after a deployment. Rehearsal evidence is separate from a
 new backup's metadata check. Late catch-up must never stop apps outside the window.
 Repository keys are reused, not regenerated for each run.
 
-Staging is capped at 5 GiB of selected file inputs with at least 1 GiB free margin.
-Per-run plaintext stages/configs are currently retained privately for inspection;
-there is **no automatic local-stage cleanup or aggregate disk quota**. Review a
-cleanup policy before enabling a recurring schedule. Root-owned host secrets and
+File and sealed bundle staging is capped at 5 GiB of selected inputs with at
+least 1 GiB of free-space margin. JSON reserves room for its bounded archive
+and the same margin. SQLite checks the engine state filesystem before stopping
+the container, allowing for media, raw DB/WAL, export, backup preparation and
+margin. These are estimates at the time of the check. Sources can grow and other
+processes can use the space. Both pause adapters recheck their window immediately
+before requesting the stop.
+
+Coordinator stages and failed Go captures are retained privately for inspection.
+There is **no automatic local-stage cleanup or aggregate disk quota**. Before
+enabling a recurring schedule, review how to age out inactive stages after
+checking their associated job and preserving any evidence needed for recovery
+or investigation. Root-owned host secrets and
 image/bootstrap refresh remain reviewed maintenance tasks, not part of this
 nightly four-adapter suite. Off-server keys/catalogs must be maintained separately.
 No real Drive retention deletion or prune is introduced by this coordinator.
@@ -145,6 +169,7 @@ generated-data test passed real local Restic job backup/check/restore and captur
 metadata validation, then failed preparation without losing the prior success.
 Neither test stopped a real app, used Google Drive or sent real Discord.
 
-Real source preflight is not certification of a first live coordinator run under
-systemd. No coordinator live pause/upload, suite-specific live message delivery,
-reboot/cancellation test or active cloud schedule is implied.
+The [systemd failure and reboot drills](TESTING.md#prepared-workflow-regression-checks)
+used a simulated Docker adapter and real local Restic. They verify the JSON guard
+recovery path after interruption. Live cloud scheduling and suite-specific
+notification delivery require their own deployment evidence.

@@ -84,3 +84,29 @@ This covers packaged entry points and display-only boundaries. It does not repla
 PTY navigation/cancellation checks, a new-user trial, real cloud verification,
 application consistency or ARM64 runtime validation. `--tui-smoke` is opt-in so the
 older published Preview can still be verified with the original `--smoke` command.
+
+## Prepared workflow regression checks
+
+Linux CI runs the Python coordinator tests alongside the Go engine suite.
+Fixtures cover a window closing while a guardian is armed, low staging space
+before pausing and a disabled Discord configuration without a webhook.
+The packaged workflow smoke test exercises disabled preflight and monitor, a
+confirmed local backup with Restic, and byte-verified restore after source removal.
+
+In a separate Ubuntu WSL test, a transient systemd user unit ran the coordinator
+with generated JSON data and a simulated Docker adapter. Killing the service
+cgroup during capture triggered its configured `ExecStopPost` rescue. The fixture
+returned to healthy, the prior verified backup timestamp stayed intact, and a
+retry passed with real local Restic.
+
+An isolated Ubuntu 24.04 QEMU guest then underwent a hard reset during JSON
+capture using the simulated Docker adapter. A systemd fixture on the next boot
+observed a changed Linux boot ID, a stopped fixture, a persisted expired guard
+and the previous verified backup timestamp. It ran `resume-paused`, observed a
+healthy fixture and verified that only the successful Restic retry advanced
+the timestamp. Independent first-user validation remains pending.
+
+The Linux amd64 development package binary also passed the generated-data
+disaster recovery drill in a fresh network-isolated container. The container
+opened the recovery kit without original source, state or key mounts, and
+verified app health, SQLite contents, media and login before cleanup.

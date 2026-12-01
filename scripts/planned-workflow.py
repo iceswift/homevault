@@ -30,6 +30,13 @@ class Stop(Exception):
     pass
 
 
+class OutsideWindow(Stop):
+    pass
+
+
+STAGING_MARGIN = 1024 ** 3
+
+
 def error_code(error):
     value = str(error) if isinstance(error, Stop) else ''
     return value if re.fullmatch(r'[a-z0-9-]{1,80}', value) else 'unexpected-error'
@@ -356,7 +363,7 @@ class Workflow:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         sizes = sum(Path(e['source']).stat().st_size for e in entries)
-        if sizes > 5 * 1024 ** 3 or shutil.disk_usage(dest.parent).free < sizes + 1024 ** 3:
+        if sizes > 5 * 1024 ** 3 or shutil.disk_usage(dest.parent).free < sizes + STAGING_MARGIN:
             raise Stop('insufficient-staging-budget')
         module.prepare({'version': 1, 'files': entries}, str(dest))
 
@@ -372,15 +379,22 @@ class Workflow:
             files, _ = self.file_entries(w)
             if not files or any(not os.access(f['source'], os.R_OK) for f in files):
                 raise Stop('unreadable-deployment-files')
-        hook = Path(self.base['discord_webhook_file'])
-        s = hook.lstat()
-        if not stat.S_ISREG(s.st_mode) or s.st_mode & 0o077 or not 0 < s.st_size <= 4096:
-            raise Stop('private-webhook-metadata-invalid')
+        if self.plan['notifications_enabled']:
+            hook = self.base.get('discord_webhook_file')
+            if not absolute(hook):
+                raise Stop('private-webhook-metadata-invalid')
+            s = Path(hook).lstat()
+            if not stat.S_ISREG(s.st_mode) or s.st_mode & 0o077 or not 0 < s.st_size <= 4096:
+                raise Stop('private-webhook-metadata-invalid')
         return {'name': w['name'], 'preflight': 'passed', 'enabled': w['enabled'], 'notifications_enabled': self.plan['notifications_enabled'],
                 'capture_window_selected': bool(w.get('window')) if w['kind'] == 'json' else None}
 
     def json_capture(self, w, stage):
         before = self.verify_json(w)
+        if not window_open(w['window']):
+            raise OutsideWindow('outside-maintenance-window')
+        if shutil.disk_usage(stage.parent).free < 2 * 1024 ** 2 + STAGING_MARGIN:
+            raise Stop('insufficient-staging-budget')
         guard = self.guards / (w['name'] + '.json')
         if guard.exists():
             raise Stop('existing-guard-requires-review')
@@ -391,16 +405,23 @@ class Workflow:
         guardian = subprocess.Popen([self.plan['homevault_binary'], 'pause-guardian', str(guard)], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         end = time.monotonic() + 3
-        while not Path(str(guard) + '.ready').exists():
+        ready = Path(str(guard) + '.ready')
+        while not ready.exists() or read(ready)['nonce'] != nonce:
             if guardian.poll() is not None or time.monotonic() > end:
                 raise Stop('guardian-not-ready-no-stop')
             time.sleep(.025)
-        if read(str(guard) + '.ready')['nonce'] != nonce:
-            raise Stop('guardian-identity-mismatch')
         stage.mkdir(mode=0o700)
+        if now() + timedelta(seconds=1) >= deadline:
+            raise Stop('pause-guard-expired-no-stop')
+        if not window_open(w['window']):
+            guard.unlink(missing_ok=True)
+            stage.rmdir()
+            raise OutsideWindow('outside-maintenance-window')
+        stop_completed = False
         started = time.monotonic()
         try:
             self.runner(['docker', 'stop', '--time', '5', w['container_id']], timeout=8)
+            stop_completed = True
             if self.inspect(w['container_id'])['running']:
                 raise Stop('container-not-stopped')
             archive = self.runner(['docker', 'cp', w['container_id'] + ':' + w['mount_target'] + '/.', '-'], timeout=5, output=True, limit=2*1024*1024)
@@ -433,7 +454,7 @@ class Workflow:
                 if time.monotonic() > end:
                     raise Stop('resume-health-failed-guard-retained')
                 time.sleep(.25)
-            if guard.exists() and read(guard)['nonce'] == nonce:
+            if stop_completed and guard.exists() and read(guard)['nonce'] == nonce:
                 guard.unlink()
         save(stage / 'manifest.json', {'version': 1, 'captured_at': captured_at, 'files': copied,
                                       'pause_seconds': round(time.monotonic()-started, 3), 'image_id': before['image']})
@@ -497,6 +518,7 @@ class Workflow:
                 else:
                     attempt['phase'] = 'capture-or-stage'
                     self.persist(w, s)
+                    stage_started = time.monotonic()
                     if w['kind'] == 'json':
                         captured, source_id = self.json_capture(w, stage)
                     elif w['kind'] == 'sealed':
@@ -516,6 +538,7 @@ class Workflow:
                         if any(src.resolve(strict=True) != target for src, target in links):
                             raise Stop('release-link-changed')
                         captured, source_id = stamp(), digest(stage / 'manifest.json')
+                    attempt['stage_seconds'] = round(time.monotonic() - stage_started, 3)
                     if (stage / 'capture-info.json').exists():
                         raise Stop('reserved-capture-metadata-path')
                     save(stage / 'capture-info.json', {'version': 1, 'captured_at': captured, 'source_id': source_id,
@@ -529,9 +552,17 @@ class Workflow:
                 j = job['latest']
                 if j['status'] != 'success' or not j['backup_passed'] or not j['check_passed'] or parsed(j['started']) < parsed(attempt['started']):
                     raise Stop('backup-check-not-verified')
+                if 'timings' in j:
+                    attempt['job_timings'] = j['timings']
                 attempt.update(result='success', phase='completed', finished=stamp(), captured_at=captured,
                                capture_verified=True, upload_verified=True, check_verified=True)
                 s.update(last_success=job['last_success'], captured_at=captured, source_id=source_id, last_job_id=j['id'])
+            except OutsideWindow:
+                run_root.rmdir()
+                attempt.update(result='skipped', phase='maintenance-window', finished=stamp())
+                s['history'] = (s.get('history', []) + [dict(attempt)])[-32:]
+                self.persist(w, s)
+                return {'name': w['name'], 'result': 'outside-maintenance-window', 'application_stopped': False}
             except BaseException as error:
                 attempt.update(result='failed', phase='cancelled' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'failed', finished=stamp(), error_code=error_code(error))
                 s['history'] = (s.get('history', []) + [dict(attempt)])[-32:]

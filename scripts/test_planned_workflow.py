@@ -59,6 +59,54 @@ class CoordinatorTest(unittest.TestCase):
         self.assertEqual(r['result'],'not-activated');self.assertFalse(self.calls)
         w=dict(self.w,enabled=True,kind='json',window=None)
         self.assertEqual(suite.run(w)['result'],'outside-maintenance-window');self.assertFalse(self.calls)
+    def test_preflight_webhook_required_only_with_notifications(self):
+        base = json.loads(self.base.read_text())
+        del base['discord_webhook_file']
+        self.base.write_text(json.dumps(base))
+        self.plan['notifications_enabled'] = False
+        suite = self.suite()
+        self.assertEqual(suite.preflight(self.w)['preflight'], 'passed')
+        self.plan['notifications_enabled'] = True
+        with self.assertRaisesRegex(m.Stop, 'private-webhook-metadata-invalid'):
+            self.suite().preflight(self.w)
+
+    def test_json_window_rechecked_after_guardian_ready(self):
+        at = datetime(2026, 10, 25, 3, 29, 59, tzinfo=timezone.utc)
+        self.w.clear()
+        self.w.update(name='fixture', project='fixture', kind='json', enabled=True, max_age_hours=36,
+                      container_id='a'*64, image_id='sha256:'+'b'*64, mount_source='/fixture/data',
+                      mount_target='/data', files=['one.json'], max_pause_seconds=20,
+                      window={'timezone':'UTC', 'start':'03:15', 'minutes':15})
+        suite = self.suite()
+        suite.verify_json = lambda _: {}
+        original = at.isoformat()
+        suite.persist(self.w, {'version':1, 'binding':suite.binding(self.w), 'latest':{}, 'history':[],
+                               'last_success':original, 'captured_at':original})
+
+        def arm(args, **kwargs):
+            nonlocal at
+            guard = Path(args[-1])
+            m.save(str(guard) + '.ready', {'nonce':m.read(guard)['nonce']})
+            at += timedelta(seconds=2)
+
+        with patch.object(m, 'now', lambda: at), patch.object(m.subprocess, 'Popen', arm):
+            self.assertEqual(suite.run(self.w)['result'], 'outside-maintenance-window')
+        self.assertEqual(suite.status(self.w)['latest']['result'], 'skipped')
+        self.assertEqual(suite.status(self.w)['last_success'], original)
+        self.assertFalse(self.calls)
+        self.assertFalse(list(suite.stages.iterdir()))
+        self.assertFalse((suite.guards/'fixture.json').exists())
+
+    def test_json_low_space_refuses_before_arming_guard(self):
+        suite = self.suite()
+        suite.verify_json = lambda _: {}
+        with patch.object(m, 'window_open', return_value=True), \
+                patch.object(m.shutil, 'disk_usage', return_value=type('Usage', (), {'free':0})()), \
+                patch.object(m.subprocess, 'Popen') as launch:
+            with self.assertRaisesRegex(m.Stop, 'insufficient-staging-budget'):
+                suite.json_capture({'window':{}}, suite.stages/'fixture')
+        launch.assert_not_called()
+        self.assertFalse(self.calls)
     def test_staging_failure_preserves_previous_success_and_alert_can_recover(self):
         self.w['enabled']=True;suite=self.suite();w=suite.workflows['static']
         original=m.stamp();state={'version':1,'binding':suite.binding(w),'last_success':original,'captured_at':original,'latest':{'result':'success'},'history':[]}
@@ -152,7 +200,7 @@ class CoordinatorTest(unittest.TestCase):
             def __init__(self,args,**kw):
                 guard=Path(args[-1]);nonce=json.loads(guard.read_text())['nonce'];m.save(str(guard)+'.ready',{'nonce':nonce})
             def poll(self):return None
-        with patch.object(m.subprocess,'Popen',Guardian):
+        with patch.object(m.subprocess,'Popen',Guardian), patch.object(m, 'window_open', return_value=True):
             with self.assertRaises(json.JSONDecodeError):suite.json_capture(w,suite.stages/'captured')
         self.assertTrue(running)
         self.assertIn(['docker','start'],calls)

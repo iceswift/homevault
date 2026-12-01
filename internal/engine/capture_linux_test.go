@@ -89,7 +89,7 @@ func TestFreshCaptureJobLockAndFailureResume(t *testing.T) {
 		if _, err := lock.Acquire(e.cfg.StateDir); !errors.Is(err, lock.ErrLocked) {
 			t.Fatal("capture not locked")
 		}
-		return e.captureProject(ctx, project, p, d)
+		return e.captureProject(ctx, project, p, d, time.Now)
 	}
 	if err := e.runBackupJob(context.Background(), "photos", prepare); err != nil {
 		t.Fatal(err)
@@ -97,6 +97,9 @@ func TestFreshCaptureJobLockAndFailureResume(t *testing.T) {
 	s, err := e.JobStatus("photos")
 	if err != nil || !s.Latest.CapturePassed || s.Latest.Status != "success" || d.stopCount != 1 || d.startCount != 1 {
 		t.Fatal(s, err)
+	}
+	if timings := s.Latest.Timings; timings == nil || timings.CaptureMS == nil || timings.BackupMS == nil || timings.CheckMS == nil {
+		t.Fatal("successful capture did not record all phase durations")
 	}
 	captures, _ := filepath.Glob(filepath.Join(e.cfg.StateDir, "captured-*"))
 	if len(captures) != 0 {
@@ -126,12 +129,55 @@ func TestCaptureRejectsFrozenSourceAndResumesOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	d.stopHook = cancel
 	if e.runBackupJob(ctx, "photos", func(ctx context.Context, project config.Project) (config.Project, func() error, error) {
-		return e.captureProject(ctx, project, p, d)
+		return e.captureProject(ctx, project, p, d, time.Now)
 	}) == nil {
 		t.Fatal("cancelled capture passed")
 	}
 	if !d.state.Running || d.startCount != 1 {
 		t.Fatal("cancelled job did not independently resume app")
+	}
+}
+
+func TestCaptureBudgetBeforeStoppingApp(t *testing.T) {
+	e, plan, docker := captureFixture(t)
+	project := e.cfg.Projects[0]
+	free, err := captureFreeBytes(filepath.Dir(e.cfg.StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(project.Databases[0].Source, int64(free/2)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = e.captureProject(t.Context(), project, plan, docker, time.Now)
+	if err == nil || !strings.Contains(err.Error(), "insufficient fresh capture staging budget") {
+		t.Fatalf("expected budget failure, got %v", err)
+	}
+	if docker.stopCount != 0 || docker.startCount != 0 {
+		t.Fatal("budget rejection touched the container")
+	}
+}
+
+func TestCaptureWindowClosesAfterGuardianIsArmed(t *testing.T) {
+	e, plan, docker := captureFixture(t)
+	plan.Timezone, plan.WindowStart, plan.WindowMinutes = "UTC", "03:15", 15
+	at := time.Date(2026, 10, 25, 3, 29, 59, 0, time.UTC)
+	e.armPauseGuard = func(string, string) error {
+		at = at.Add(2 * time.Second)
+		return nil
+	}
+	err := e.runBackupJob(t.Context(), "photos", func(ctx context.Context, project config.Project) (config.Project, func() error, error) {
+		return e.captureProject(ctx, project, plan, docker, func() time.Time { return at })
+	})
+	if !errors.Is(err, ErrOutsideMaintenanceWindow) || docker.stopCount != 0 || docker.startCount != 0 {
+		t.Fatalf("late capture touched the container or failed incorrectly: %v", err)
+	}
+	guard := filepath.Join(e.cfg.StateDir, "guards", "photos.json")
+	if _, err := os.Lstat(guard); !os.IsNotExist(err) {
+		t.Fatalf("unused guard still present: %v", err)
+	}
+	status, err := e.JobStatus("photos")
+	if err != nil || status.Latest.Status != "never-run" || len(status.History) != 0 {
+		t.Fatalf("skipped capture changed job status: %+v, %v", status, err)
 	}
 }
 func TestGuardRecoveryWithStaleLock(t *testing.T) {
