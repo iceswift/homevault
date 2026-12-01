@@ -35,6 +35,7 @@ class OutsideWindow(Stop):
 
 
 STAGING_MARGIN = 1024 ** 3
+ATTEMPT_ID = re.compile(r'[0-9a-f]{24}')
 
 
 def error_code(error):
@@ -63,6 +64,59 @@ def digest(path):
         for block in iter(lambda: f.read(1024 * 1024), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def staged_bytes(path, device):
+    """Estimate allocated bytes within one filesystem without following links."""
+    root = path.lstat()
+    if not stat.S_ISDIR(root.st_mode) or root.st_dev != device:
+        return 0, False
+    total = root.st_blocks * 512
+    safe = True
+
+    def fail(error):
+        raise error
+
+    for _, dirs, files, fd in os.fwalk(path, onerror=fail, follow_symlinks=False):
+        for name in dirs + files:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if info.st_dev != device or not (stat.S_ISDIR(info.st_mode) or
+                                             stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+                safe = False
+                if name in dirs:
+                    dirs.remove(name)
+                continue
+            total += info.st_blocks * 512
+    return total, safe
+
+
+def stage_disposition(record, attempt_id, now_at, older_than_hours):
+    if record is None:
+        return 'untrusted-workflow-state'
+    latest = record.get('latest', {})
+    history = record.get('history', [])
+    if not isinstance(latest, dict) or not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
+        return 'untrusted-workflow-state'
+    if latest.get('result') == 'running':
+        return 'running-or-interrupted'
+    attempt = latest if latest.get('id') == attempt_id else next(
+        (item for item in history if item.get('id') == attempt_id), {})
+    if not attempt:
+        return 'no-attempt-record'
+    if attempt.get('result') != 'success' or not all(
+            attempt.get(key) is True for key in ('capture_verified', 'upload_verified', 'check_verified')):
+        return 'attempt-not-verified'
+    try:
+        started = parsed(attempt['started'])
+        finished = parsed(attempt['finished'])
+    except (ValueError, TypeError, KeyError, Stop):
+        return 'invalid-attempt-time'
+    if not started <= finished <= now_at:
+        return 'invalid-attempt-time'
+    if older_than_hours is None:
+        return 'verified'
+    age_hours = (now_at - finished).total_seconds() / 3600
+    return 'candidate' if age_hours >= older_than_hours else 'recent'
 
 
 def private_dir(path):
@@ -270,6 +324,58 @@ class Workflow:
 
     def persist(self, w, s):
         save(self.state_dir / (w['name'] + '.json'), s)
+
+    def staging(self, older_than_hours=None):
+        # Serialize the coordinator snapshot with run(). The Go engine can
+        # manage its own stages independently, so its entries stay protected.
+        with locked(self.state_dir / 'workflow.lock'):
+            at = now()
+            records = {}
+            guarded = set()
+            for name, workflow in self.workflows.items():
+                try:
+                    records[name] = self.status(workflow)
+                except (Stop, OSError, ValueError):
+                    records[name] = None
+                guard = (self.guards / (name + '.json') if workflow['kind'] == 'json' else
+                         Path(self.base['state_dir']) / 'guards' / (workflow['project'] + '.json'))
+                if os.path.lexists(guard):
+                    guarded.add(name)
+
+            roots = [('coordinator', self.stages), ('engine', Path(self.base['state_dir']))]
+            areas = []
+            for area, root in roots:
+                if not os.path.lexists(root):
+                    continue
+                info = root.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+                    raise Stop('unsafe-staging-root')
+                entries = []
+                for path in sorted(root.iterdir()):
+                    if area == 'engine' and not path.name.startswith(('captured-', 'prepared-')):
+                        continue
+                    name, _, attempt_id = path.name.rpartition('-')
+                    try:
+                        allocated, safe = staged_bytes(path, info.st_dev)
+                    except OSError:
+                        allocated, safe = 0, False
+                    if area == 'engine':
+                        reason = 'engine-managed'
+                    elif not safe:
+                        reason = 'unmeasured-or-unsafe-tree'
+                    elif name not in records or not ATTEMPT_ID.fullmatch(attempt_id):
+                        reason = 'unrecognized-stage'
+                    elif name in guarded or os.path.lexists(path / '.keep'):
+                        reason = 'protected'
+                    else:
+                        reason = stage_disposition(records[name], attempt_id, at, older_than_hours)
+                    entries.append({'stage': path.name, 'allocated_bytes': allocated,
+                                    'complete_measurement': safe, 'reason': reason})
+                areas.append({'area': area, 'free_bytes': shutil.disk_usage(root).free, 'entries': entries,
+                              'allocated_bytes': sum(e['allocated_bytes'] for e in entries),
+                              'candidate_bytes': sum(e['allocated_bytes'] for e in entries if e['reason'] == 'candidate')})
+            return {'mode': 'inventory' if older_than_hours is None else 'dry-run', 'areas': areas,
+                    'older_than_hours': older_than_hours}
 
     def cli(self, cfg, *args, output=False, timeout=5500):
         return self.runner([self.plan['homevault_binary'], '--config', cfg, '--timeout', '90m', *args], timeout=timeout, output=output)
@@ -576,17 +682,29 @@ class Workflow:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', required=True)
-    parser.add_argument('command', choices=['preflight', 'run', 'monitor'])
+    parser.add_argument('command', choices=['preflight', 'run', 'monitor', 'staging'])
     parser.add_argument('name', nargs='?', default='all')
     parser.add_argument('--confirm', action='store_true')
     parser.add_argument('--no-send', action='store_true')
+    parser.add_argument('--older-than-hours', type=int, help='staging only: show candidates at least this old')
     args = parser.parse_args()
     if args.command == 'run' and not args.confirm:
         raise Stop('run-requires-confirmation')
+    if args.older_than_hours is not None and (args.command != 'staging' or args.older_than_hours < 1):
+        parser.error('--older-than-hours requires staging and a positive number of hours')
+    if args.command == 'staging' and (args.name != 'all' or args.confirm or args.no_send):
+        parser.error('staging reports the whole suite; use only --older-than-hours to request a dry run')
     if os.name != 'posix':
         raise Stop('linux-required')
     os.umask(0o077)
     suite = Workflow(args.plan)
+    if args.command == 'staging':
+        try:
+            print(json.dumps(suite.staging(args.older_than_hours), indent=2))
+        except (Stop, OSError) as error:
+            print(json.dumps({'result': 'unavailable', 'code': error_code(error)}))
+            return 1
+        return 0
     selected = list(suite.workflows.values()) if args.name == 'all' else [suite.workflows[args.name]]
     failed = False
     for w in selected:
